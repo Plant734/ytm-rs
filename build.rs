@@ -1,12 +1,5 @@
 // Embed the app icon into the Windows executable (Explorer, taskbar, shortcuts).
 fn main() {
-    println!("cargo:rerun-if-env-changed=YTM_VERSION");
-    if let Ok(version) = std::env::var("YTM_VERSION")
-        && !version.is_empty()
-    {
-        // Make the release workflow's version available to `option_env!` in the app.
-        println!("cargo:rustc-env=YTM_VERSION={version}");
-    }
     println!("cargo:rerun-if-changed=assets/icon/icon.ico");
     theme_covers();
     theme_presets();

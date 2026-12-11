@@ -7,6 +7,7 @@
 //!   Linux and macOS, just those variables.
 //! - Off: always direct.
 //! - Custom: `http://host:port` or `socks5://host:port`, optionally `user:pass@`.
+//! - WireProxy: a managed WireProxy process and its local SOCKS5 listener.
 //!
 //! Streams and the requests that resolve them must leave from the same address (a
 //! stream URL is tied to the IP that asked for it), which one setting for everything
@@ -27,6 +28,34 @@ pub enum Setting {
     System,
     Off,
     Custom(String),
+    WireProxy(WireProxyConfig),
+}
+
+/// The selected WireGuard configuration for the managed WireProxy process.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct WireProxyConfig {
+    pub config: String,
+}
+
+impl Default for WireProxyConfig {
+    fn default() -> Self {
+        Self { config: String::new() }
+    }
+}
+
+impl WireProxyConfig {
+    fn validate(&self) -> anyhow::Result<&Path> {
+        let path = Path::new(self.config.trim());
+        anyhow::ensure!(!self.config.trim().is_empty() && path.is_file(), "{}", crate::tr!("settings-wireproxy-config-missing"));
+        anyhow::ensure!(!self.config.chars().any(|ch| matches!(ch, '\r' | '\n')), "{}", crate::tr!("settings-wireproxy-config-missing"));
+        Ok(path)
+    }
+
+    fn proxy_url(&self) -> anyhow::Result<url::Url> {
+        let _ = self.validate()?;
+        parse(&format!("socks5://{WIREPROXY_BIND_ADDRESS}"))
+    }
 }
 
 impl Setting {
@@ -36,6 +65,7 @@ impl Setting {
             Setting::System => crate::tr!("settings-proxy-use-system-system"),
             Setting::Off => crate::tr!("settings-proxy-off"),
             Setting::Custom(_) => crate::tr!("settings-custom"),
+            Setting::WireProxy(_) => crate::tr!("settings-proxy-wireproxy"),
         }
     }
 
@@ -45,6 +75,7 @@ impl Setting {
             Setting::Off => None,
             Setting::Custom(u) => parse(u).ok(),
             Setting::System => system(),
+            Setting::WireProxy(config) => config.proxy_url().ok(),
         }
     }
 }
@@ -52,8 +83,12 @@ impl Setting {
 /// Environment variable that hands the setting to child processes (sign-in windows).
 const CHILD_ENV: &str = "YTM_PROXY_CHILD";
 const VAULT: &str = "proxy";
+const WIREPROXY_CONFIG: &str = "wireproxy.json";
+const WIREPROXY_MANAGED_CONFIG: &str = "wireproxy-managed.conf";
+const WIREPROXY_BIND_ADDRESS: &str = "127.0.0.1:25344";
 
 static ACTIVE: OnceLock<Setting> = OnceLock::new();
+static WIREPROXY: std::sync::Mutex<Option<std::process::Child>> = std::sync::Mutex::new(None);
 
 /// Read the setting once at launch (child processes take their parent's).
 pub fn init(data_dir: &Path) {
@@ -63,10 +98,18 @@ pub fn init(data_dir: &Path) {
         Ok(v) => Setting::Custom(v),
         Err(_) => load(data_dir),
     };
+    if let Setting::WireProxy(config) = &s {
+        start_wireproxy(config, data_dir);
+    }
     if let Some(p) = s.resolve() {
         // Not `label`: the language isn't picked yet, and a message looked up now would
         // pick English for the whole run.
-        let mode = if matches!(s, Setting::Custom(_)) { "custom" } else { "system" };
+        let mode = match &s {
+            Setting::Custom(_) => "custom",
+            Setting::WireProxy(_) => "wireproxy",
+            Setting::System => "system",
+            Setting::Off => "off",
+        };
         log::info!("proxy: {mode} ({})", redact(&p));
     }
     let _ = ACTIVE.set(s);
@@ -81,6 +124,7 @@ pub fn active() -> &'static Setting {
 pub fn in_use() -> bool {
     match active() {
         Setting::Custom(_) => true,
+        Setting::WireProxy(_) => true,
         Setting::System => system().is_some(),
         Setting::Off => false,
     }
@@ -90,11 +134,20 @@ pub fn load(data_dir: &Path) -> Setting {
     match std::fs::read_to_string(data_dir.join("proxy")).unwrap_or_default().trim() {
         "off" => Setting::Off,
         "custom" => crate::vault::get(VAULT, data_dir).and_then(|b| String::from_utf8(b).ok()).map_or(Setting::System, Setting::Custom),
+        "wireproxy" => Setting::WireProxy(load_wireproxy_config(data_dir)),
         _ => Setting::System,
     }
 }
 
+pub fn load_wireproxy_config(data_dir: &Path) -> WireProxyConfig {
+    std::fs::read(data_dir.join(WIREPROXY_CONFIG))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
 pub fn save(data_dir: &Path, s: &Setting) -> anyhow::Result<()> {
+    std::fs::create_dir_all(data_dir)?;
     let mode = match s {
         Setting::System => "system",
         Setting::Off => "off",
@@ -103,12 +156,98 @@ pub fn save(data_dir: &Path, s: &Setting) -> anyhow::Result<()> {
             crate::vault::set(VAULT, data_dir, u.trim().as_bytes())?;
             "custom"
         }
+        Setting::WireProxy(config) => {
+            config.validate()?;
+            std::fs::write(data_dir.join(WIREPROXY_CONFIG), serde_json::to_vec_pretty(config)?)?;
+            "wireproxy"
+        }
     };
     if !matches!(s, Setting::Custom(_)) {
         crate::vault::delete(VAULT, data_dir);
     }
     std::fs::write(data_dir.join("proxy"), mode)?;
     Ok(())
+}
+
+/// Start WireProxy for this app run. It stays in the foreground so shutdown can stop it.
+fn start_wireproxy(config: &WireProxyConfig, data_dir: &Path) {
+    let wireguard_config = match config.validate() {
+        Ok(path) => path,
+        Err(e) => {
+            log::error!("wireproxy: {e:#}");
+            return;
+        }
+    };
+    let wireguard_config = wireguard_config.to_string_lossy().replace('\\', "/");
+    let managed_config = data_dir.join(WIREPROXY_MANAGED_CONFIG);
+    let config_contents = format!("WGConfig = {wireguard_config}\n\n[Socks5]\nBindAddress = {WIREPROXY_BIND_ADDRESS}\n");
+    if let Err(e) = std::fs::create_dir_all(data_dir).and_then(|()| std::fs::write(&managed_config, config_contents)) {
+        log::error!("wireproxy: couldn't create the managed config: {e}");
+        return;
+    }
+    let executable_name = if cfg!(windows) { "wireproxy.exe" } else { "wireproxy" };
+    let executable = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join(executable_name)))
+        .filter(|path| path.is_file())
+        .unwrap_or_else(|| executable_name.into());
+    let mut command = std::process::Command::new(&executable);
+    command
+        .arg("-c")
+        .arg(&managed_config)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(e) => {
+            log::error!("wireproxy: couldn't start {}: {e}", executable.display());
+            return;
+        }
+    };
+    let address: std::net::SocketAddr = WIREPROXY_BIND_ADDRESS.parse().expect("fixed loopback listener address");
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                log::error!("wireproxy: exited before its SOCKS5 listener was ready ({status})");
+                return;
+            }
+            Err(e) => {
+                log::error!("wireproxy: couldn't check the process: {e}");
+                let _ = child.kill();
+                let _ = child.wait();
+                return;
+            }
+            Ok(None) => {}
+        }
+        if std::net::TcpStream::connect_timeout(&address, Duration::from_millis(100)).is_ok() {
+            log::info!("wireproxy: started; SOCKS5 listener is ready at {address}");
+            *WIREPROXY.lock().unwrap() = Some(child);
+            return;
+        }
+        if Instant::now() >= deadline {
+            log::error!("wireproxy: SOCKS5 listener at {address} wasn't ready after 8 seconds");
+            let _ = child.kill();
+            let _ = child.wait();
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Stop the managed WireProxy when the app's event loop ends.
+pub fn shutdown() {
+    if let Some(mut child) = WIREPROXY.lock().unwrap().take() {
+        let _ = child.kill();
+        let _ = child.wait();
+        log::info!("wireproxy: stopped");
+    }
 }
 
 /// Check a custom proxy URL: scheme, host and port.
@@ -208,7 +347,7 @@ fn build_for(n: u32) -> reqwest::Client {
 /// Whether the proxy can be asked for another exit: a SOCKS proxy without a sign-in
 /// of its own, i.e. Tor (which isolates circuits by username).
 pub fn can_switch_exit() -> bool {
-    active().resolve().is_some_and(|p| p.scheme().starts_with("socks") && p.username().is_empty())
+    !matches!(active(), Setting::WireProxy(_)) && active().resolve().is_some_and(|p| p.scheme().starts_with("socks") && p.username().is_empty())
 }
 
 /// Move to an exit where YouTube Music is offered (it isn't where the current one
@@ -253,6 +392,9 @@ fn apply_with(b: reqwest::ClientBuilder, s: &Setting) -> reqwest::ClientBuilder 
             }
         },
         (Setting::Off, None) => b.no_proxy(),
+        // A missing/bad WireProxy setup must fail closed rather than use an environment
+        // proxy or connect directly.
+        (Setting::WireProxy(_), None) => b.proxy(reqwest::Proxy::all("socks5://127.0.0.1:0").expect("static WireProxy fallback address is valid")),
         // System with nothing set in Windows: reqwest still honours HTTPS_PROXY & co.
         _ => b,
     }
@@ -265,6 +407,7 @@ pub fn pass_to(cmd: &mut std::process::Command) {
         (Setting::Off, _) => "off".to_owned(),
         (_, Some(port)) if needs_relay() => format!("http://127.0.0.1:{port}"),
         (Setting::Custom(u), _) => u.clone(),
+        (Setting::WireProxy(config), _) => config.proxy_url().map(|p| p.to_string()).unwrap_or_else(|_| "socks5://127.0.0.1:0".to_owned()),
         (Setting::System, _) => "system".to_owned(),
     };
     cmd.env(CHILD_ENV, v);
@@ -277,7 +420,7 @@ static RELAY: OnceLock<u16> = OnceLock::new();
 /// only told a host and port. On Windows a system proxy is WebView2's own business.
 pub fn needs_relay() -> bool {
     let p = match active() {
-        Setting::Custom(_) => active().resolve(),
+        Setting::Custom(_) | Setting::WireProxy(_) => active().resolve(),
         _ if cfg!(target_os = "linux") => webkit_proxy(),
         _ => None,
     };
@@ -360,7 +503,7 @@ pub fn webview(b: wry::WebViewBuilder<'_>, unbound: bool) -> wry::WebViewBuilder
         let features = if unbound { format!("{DEFAULT},DeviceBoundSessions,EnableBoundSessionCredentials") } else { DEFAULT.to_owned() };
         match (active(), active().resolve()) {
             (Setting::Off, _) => return b.with_additional_browser_args(format!("{features} --no-proxy-server")),
-            (Setting::Custom(_), Some(p)) => {
+            (Setting::Custom(_) | Setting::WireProxy(_), Some(p)) => {
                 let scheme = if p.scheme().starts_with("socks") { "socks5" } else { p.scheme() };
                 let (host, port) = (p.host_str().unwrap_or_default(), p.port_or_known_default().unwrap_or(8080));
                 return b.with_additional_browser_args(format!("{features} --proxy-server={scheme}://{host}:{port}"));
@@ -408,7 +551,11 @@ fn has_login(p: &url::Url) -> bool {
 /// A TCP connection to `host:port`, through the active proxy when there is one.
 /// Used for Listen together's WebSocket, which reqwest doesn't carry.
 pub async fn connect(host: &str, port: u16) -> anyhow::Result<TcpStream> {
-    let Some(p) = active().resolve().or_else(env_proxy) else {
+    let p = match active() {
+        Setting::WireProxy(_) => Some(active().resolve().ok_or_else(|| anyhow::anyhow!("{}", crate::tr!("settings-wireproxy-config-missing")))?),
+        _ => active().resolve().or_else(env_proxy),
+    };
+    let Some(p) = p else {
         return Ok(TcpStream::connect((host, port)).await?);
     };
     let (ph, pp) = (p.host_str().unwrap_or_default().to_owned(), p.port_or_known_default().unwrap_or(8080));
@@ -563,8 +710,10 @@ fn windows_proxy() -> Option<(bool, String)> {
 
 /// Try a setting before saving it: one request through it to YouTube Music.
 pub async fn test(s: &Setting) -> anyhow::Result<Duration> {
-    if let Setting::Custom(u) = s {
-        parse(u)?;
+    match s {
+        Setting::Custom(u) => { parse(u)?; }
+        Setting::WireProxy(config) => { config.proxy_url()?; }
+        _ => {}
     }
     // As long as the app itself would wait, so a slow line that works isn't failed here.
     let http = apply_with(reqwest::Client::builder().connect_timeout(CONNECT).timeout(CONNECT + Duration::from_secs(5)), s).build()?;
@@ -575,7 +724,7 @@ pub async fn test(s: &Setting) -> anyhow::Result<Duration> {
     let took = t0.elapsed();
     // Reaching YouTube isn't enough: where the proxy comes out, YouTube Music must be offered.
     if !crate::ytmapi::offered_through(&http).await {
-        let tor = s.resolve().is_some_and(|p| p.scheme().starts_with("socks") && p.username().is_empty());
+        let tor = !matches!(s, Setting::WireProxy(_)) && s.resolve().is_some_and(|p| p.scheme().starts_with("socks") && p.username().is_empty());
         anyhow::ensure!(tor, "it connects, but YouTube Music isn't available where this proxy comes out. Try a server in another country.");
         log::info!("proxy test: this exit isn't offered YouTube Music; the app switches exits by itself");
     }

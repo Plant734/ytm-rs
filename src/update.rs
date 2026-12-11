@@ -17,7 +17,7 @@
 //! place of the file it was started from (`$APPIMAGE`) as it closes. A Flatpak (which
 //! always has `/.flatpak-info`) only says so too, and is updated through Flatpak. Every platform has a portable build too (a
 //! `portable.txt` marker; inside the app bundle on macOS), which updates from the
-//! portable download. Dev builds never update themselves.
+//! portable download. Development builds can also update the copy they're run from.
 //!
 //! Nothing waits a fixed time for the app to exit. The installer is run by a copy of
 //! this exe staged in the updates folder ([`apply_main`]), which waits for this process
@@ -99,6 +99,10 @@ pub struct Updater {
     dir: PathBuf,
     wake: Arc<dyn Fn() + Send + Sync>,
     notes: Notes,
+    /// Signals the active release check or download to stop.
+    cancel: Arc<Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
+    /// Serializes cancellation with publishing a completed update.
+    cancelled: Arc<Mutex<bool>>,
     /// Total downloads of every release asset: None until asked, Some(None) while fetching.
     downloads: Arc<Mutex<Option<Option<u64>>>>,
     /// The nightly channel, rather than stable.
@@ -557,6 +561,8 @@ impl Updater {
             dir,
             wake: Arc::new(wake),
             notes: Default::default(),
+            cancel: Default::default(),
+            cancelled: Arc::new(Mutex::new(false)),
             downloads: Default::default(),
             nightly: Arc::new(AtomicBool::new(nightly)),
         }
@@ -578,6 +584,40 @@ impl Updater {
 
     pub fn state(&self) -> State {
         self.state.lock().unwrap().clone()
+    }
+
+    /// Stop the current check or download, and discard an update that's ready to install.
+    pub fn cancel(&self) {
+        let mut cancelled = self.cancelled.lock().unwrap();
+        match self.state() {
+            State::Checking | State::Downloading { .. } => {
+                *cancelled = true;
+                if let Some(signal) = self.cancel.lock().unwrap().take() {
+                    let _ = signal.send(());
+                }
+            }
+            State::Ready { .. } => {
+                *cancelled = true;
+                self.cancel.lock().unwrap().take();
+                self.discard_staged();
+                self.set(State::Idle);
+                *cancelled = false;
+            }
+            _ => {}
+        }
+    }
+
+    /// Remove downloads and unpacked files left by a canceled update, preserving the
+    /// helper and log from a prior install attempt.
+    fn discard_staged(&self) {
+        let Ok(entries) = std::fs::read_dir(&self.dir) else { return };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if matches!(path.file_name().and_then(|name| name.to_str()), Some(HELPER | FAILED | "install.log")) {
+                continue;
+            }
+            let _ = if path.is_dir() { std::fs::remove_dir_all(path) } else { std::fs::remove_file(path) };
+        }
     }
 
     fn set(&self, s: State) {
@@ -657,21 +697,59 @@ impl Updater {
 
     /// Check for a newer release and download it, in the background.
     pub fn check(&self) {
+        let mut cancelled = self.cancelled.lock().unwrap();
         if matches!(self.state(), State::Checking | State::Downloading { .. } | State::Ready { .. }) {
             return;
         }
+        *cancelled = false;
+        let (signal, mut cancel_rx) = tokio::sync::oneshot::channel();
+        *self.cancel.lock().unwrap() = Some(signal);
         self.set(State::Checking);
+        drop(cancelled);
         let this = self.clone();
         std::thread::spawn(move || {
             let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
                 Ok(rt) => rt,
-                Err(e) => return this.set(State::Failed(e.to_string())),
+                Err(e) => {
+                    let mut cancelled = this.cancelled.lock().unwrap();
+                    if *cancelled {
+                        this.discard_staged();
+                        this.set(State::Idle);
+                        *cancelled = false;
+                    } else {
+                        this.set(State::Failed(e.to_string()));
+                    }
+                    this.cancel.lock().unwrap().take();
+                    return;
+                }
             };
             loop {
                 let nightly = this.nightly.load(Relaxed);
-                let result = rt.block_on(this.run(nightly));
+                let result = rt.block_on(async {
+                    tokio::select! {
+                        biased;
+                        _ = &mut cancel_rx => None,
+                        result = this.run(nightly) => Some(result),
+                    }
+                });
+                let mut cancelled = this.cancelled.lock().unwrap();
+                let Some(result) = result else {
+                    this.discard_staged();
+                    this.set(State::Idle);
+                    *cancelled = false;
+                    this.cancel.lock().unwrap().take();
+                    break;
+                };
+                if *cancelled {
+                    this.discard_staged();
+                    this.set(State::Idle);
+                    *cancelled = false;
+                    this.cancel.lock().unwrap().take();
+                    break;
+                }
                 // The channel changed while this ran: check again on the new one.
                 if this.nightly.load(Relaxed) != nightly {
+                    drop(cancelled);
                     continue;
                 }
                 match result {
@@ -687,6 +765,7 @@ impl Updater {
                         }
                     },
                 }
+                this.cancel.lock().unwrap().take();
                 break;
             }
         });

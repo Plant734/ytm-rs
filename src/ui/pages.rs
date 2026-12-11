@@ -4031,26 +4031,21 @@ fn settings_connections(app: &mut App, ui: &mut Ui) {
 /// Settings › Updates.
 fn settings_updates(app: &mut App, ui: &mut Ui) {
     let state = app.updater.as_ref().map(|u| u.state());
-    let installed = super::updatable();
-    let (mut check, mut restart, mut channel) = (false, false, None);
+    let (mut check, mut restart, mut cancel, mut channel) = (false, false, false, None);
     settings_section(ui, tr!("settings-updates"), None, None, |ui| {
         use crate::update::State;
-        let status = if !installed {
-            tr!("settings-updates-dev-build").to_owned()
-        } else {
-            match &state {
-                Some(State::Checking) => tr!("settings-checking-for-updates").to_owned(),
-                Some(State::UpToDate) => tr!("settings-up-to-date", version = crate::update::current_version()),
-                Some(State::Downloading { version, percent }) => tr!("settings-update-downloading", version = version.as_str(), percent = *percent),
-                Some(State::Ready { version, .. }) => tr!("settings-update-ready", version = version.as_str()),
-                Some(State::Available { version, .. }) => tr!("settings-update-available", version = version.as_str(), step = crate::update::package_step()),
-                Some(State::RateLimited { until }) => {
-                    let secs = until.saturating_duration_since(std::time::Instant::now()).as_secs();
-                    tr!("settings-update-rate-limited", minutes = secs.div_ceil(60).max(1))
-                }
-                Some(State::Failed(e)) => tr!("settings-update-failed", error = e.to_string()),
-                _ => tr!("settings-version", version = crate::update::current_version()),
+        let status = match &state {
+            Some(State::Checking) => tr!("settings-checking-for-updates").to_owned(),
+            Some(State::UpToDate) => tr!("settings-up-to-date", version = crate::update::current_version()),
+            Some(State::Downloading { version, percent }) => tr!("settings-update-downloading", version = version.as_str(), percent = *percent),
+            Some(State::Ready { version, .. }) => tr!("settings-update-ready", version = version.as_str()),
+            Some(State::Available { version, .. }) => tr!("settings-update-available", version = version.as_str(), step = crate::update::package_step()),
+            Some(State::RateLimited { until }) => {
+                let secs = until.saturating_duration_since(std::time::Instant::now()).as_secs();
+                tr!("settings-update-rate-limited", minutes = secs.div_ceil(60).max(1))
             }
+            Some(State::Failed(e)) => tr!("settings-update-failed", error = e.to_string()),
+            _ => tr!("settings-version", version = crate::update::current_version()),
         };
         let auto_desc = if crate::update::packaged() {
             tr!("settings-automatic-updates-desc-packaged")
@@ -4058,34 +4053,34 @@ fn settings_updates(app: &mut App, ui: &mut Ui) {
             tr!("settings-automatic-updates-desc")
         };
         setting_row(ui, tr!("settings-automatic-updates"), Some(auto_desc), |ui| {
-            ui.add_enabled_ui(installed, |ui| toggle(ui, &mut app.auto_update, tr!("settings-automatic-updates")));
+            toggle(ui, &mut app.auto_update, tr!("settings-automatic-updates"));
         });
         divider(ui);
         // A Flatpak gets whichever version Flatpak gives it: there's no channel to pick.
         if !crate::update::flatpak() {
             let desc = tr!("extra-channel-release-desc");
             setting_row(ui, tr!("settings-update-channel"), Some(desc), |ui| {
-                ui.add_enabled_ui(installed, |ui| {
-                    let btn = dropdown_button(ui, if app.update_nightly { tr!("settings-nightly") } else { tr!("settings-stable") }, 140.0, tr!("settings-update-channel"));
-                    widgets::menu_popup(&btn).show(|ui| {
-                        widgets::menu_body(ui, 140.0);
-                        for (label, nightly) in [(tr!("settings-stable"), false), (tr!("settings-nightly"), true)] {
-                            if option_row(ui, label, nightly == app.update_nightly).clicked() {
-                                channel = Some(nightly);
-                                ui.close();
-                            }
+                let btn = dropdown_button(ui, if app.update_nightly { tr!("settings-nightly") } else { tr!("settings-stable") }, 140.0, tr!("settings-update-channel"));
+                widgets::menu_popup(&btn).show(|ui| {
+                    widgets::menu_body(ui, 140.0);
+                    for (label, nightly) in [(tr!("settings-stable"), false), (tr!("settings-nightly"), true)] {
+                        if option_row(ui, label, nightly == app.update_nightly).clicked() {
+                            channel = Some(nightly);
+                            ui.close();
                         }
-                    });
+                    }
                 });
             });
             divider(ui);
         }
         setting_row(ui, tr!("settings-status"), Some(&status), |ui| {
-            if !installed {
-                return;
-            }
             match &state {
-                Some(State::Ready { .. }) => restart = pill(ui, tr!("settings-restart-to-update"), Some(icon::SPARKLES), true).clicked(),
+                Some(State::Ready { .. }) => {
+                    ui.horizontal(|ui| {
+                        restart = pill(ui, tr!("settings-restart-to-update"), Some(icon::SPARKLES), true).clicked();
+                        cancel = pill(ui, tr!("settings-cancel-update"), None, false).clicked();
+                    });
+                }
                 // A Flatpak has nothing to download: Flatpak updates it.
                 Some(State::Available { url, .. }) if !crate::update::flatpak() => {
                     if pill(ui, tr!("settings-download"), Some(icon::SPARKLES), true).clicked() {
@@ -4093,7 +4088,10 @@ fn settings_updates(app: &mut App, ui: &mut Ui) {
                     }
                 }
                 Some(State::Checking | State::Downloading { .. }) => {
-                    widgets::loader(ui);
+                    ui.horizontal(|ui| {
+                        widgets::loader(ui);
+                        cancel = pill(ui, tr!("settings-cancel-update"), None, false).clicked();
+                    });
                 }
                 _ => check = pill(ui, tr!("settings-check-now"), None, false).clicked(),
             }
@@ -4137,6 +4135,9 @@ fn settings_updates(app: &mut App, ui: &mut Ui) {
     });
     if let Some(nightly) = channel {
         app.set_update_nightly(nightly);
+    }
+    if cancel && let Some(u) = &app.updater {
+        u.cancel();
     }
     if check && let Some(u) = &app.updater {
         u.check();
@@ -4267,6 +4268,10 @@ fn settings_sign_off(app: &mut App, ui: &mut Ui) {
 fn network(app: &mut App, ui: &mut Ui) {
     use crate::proxy::{self, Setting};
     const HIGHLIGHT_SECS: f64 = 3.0;
+    if let Some(path) = app.wireproxy_config_pick.lock().unwrap().take() {
+        app.wireproxy_config = path.to_string_lossy().into_owned();
+        app.proxy_error = None;
+    }
     let label = tr!("settings-backup-stream");
     setting_row(ui, label, Some(tr!("settings-backup-stream-desc")), |ui| {
         let response = toggle(ui, &mut app.backup_stream, label);
@@ -4297,7 +4302,7 @@ fn network(app: &mut App, ui: &mut Ui) {
         let btn = dropdown_button(ui, app.proxy_mode.label(), 220.0, tr!("settings-proxy"));
         widgets::menu_popup(&btn).show(|ui| {
             widgets::menu_body(ui, 220.0);
-            for s in [Setting::System, Setting::Off, Setting::Custom(String::new())] {
+            for s in [Setting::System, Setting::Off, Setting::Custom(String::new()), Setting::WireProxy(crate::proxy::WireProxyConfig::default())] {
                 if option_row(ui, s.label(), same(&s, &app.proxy_mode)).clicked() {
                     pick = Some(s);
                     ui.close();
@@ -4309,8 +4314,8 @@ fn network(app: &mut App, ui: &mut Ui) {
         app.proxy_error = None;
         *app.proxy_test.lock().unwrap() = None;
         app.proxy_mode = s.clone();
-        // System and Off take effect as picked; a custom address once it's saved.
-        if !matches!(s, Setting::Custom(_)) {
+        // System and Off take effect as picked; custom proxy settings take effect when saved.
+        if !matches!(s, Setting::Custom(_) | Setting::WireProxy(_)) {
             match proxy::save(app.backend.data_dir(), &s) {
                 Ok(()) => app.proxy_saved = s,
                 Err(e) => app.proxy_error = Some(format!("{e:#}")),
@@ -4365,6 +4370,56 @@ fn network(app: &mut App, ui: &mut Ui) {
             }
             ui.add_space(12.0);
         }
+        Setting::WireProxy(_) => {
+            divider(ui);
+            ui.add_space(12.0);
+            ui.label(tr!("settings-wireproxy-config"));
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                let button = pill(ui, tr!("settings-wireproxy-pick"), None, false);
+                if button.clicked() {
+                    let (slot, ctx) = (app.wireproxy_config_pick.clone(), ui.ctx().clone());
+                    std::thread::spawn(move || {
+                        let path = super::picking(|| {
+                            rfd::FileDialog::new()
+                                .set_title(crate::tr!("settings-wireproxy-config-title"))
+                                .add_filter("WireGuard config", &["conf"])
+                                .pick_file()
+                        });
+                        if let Some(path) = path {
+                            *slot.lock().unwrap() = Some(path);
+                            ctx.request_repaint();
+                        }
+                    });
+                }
+                let file_name = std::path::Path::new(app.wireproxy_config.trim())
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or_else(|| tr!("settings-wireproxy-no-file").to_string());
+                ui.label(file_name).on_hover_text(app.wireproxy_config.as_str());
+            });
+            ui.add_space(4.0);
+            widgets::note(ui, tr!("settings-wireproxy-hint"), theme::regular(12.5), theme::text_dim());
+            ui.add_space(10.0);
+            let wireproxy = Setting::WireProxy(crate::proxy::WireProxyConfig { config: app.wireproxy_config.trim().to_owned() });
+            let saved = app.proxy_saved == wireproxy;
+            let mut save = false;
+            ui.horizontal(|ui| {
+                save = pill(ui, if saved { tr!("settings-saved") } else { tr!("settings-save") }, None, !saved).clicked() && !saved;
+            });
+            if save {
+                match proxy::save(app.backend.data_dir(), &wireproxy) {
+                    Ok(()) => {
+                        app.proxy_saved = wireproxy.clone();
+                        app.proxy_mode = wireproxy;
+                        app.proxy_error = None;
+                    }
+                    Err(e) => app.proxy_error = Some(format!("{e:#}")),
+                }
+            }
+            ui.add_space(12.0);
+        }
         Setting::Off => {}
     }
     if let Some(e) = &app.proxy_error {
@@ -4372,8 +4427,15 @@ fn network(app: &mut App, ui: &mut Ui) {
         ui.add_space(8.0);
     }
     divider(ui);
+    let test_setting = match &app.proxy_mode {
+        Setting::Custom(_) => Setting::Custom(app.proxy_url.trim().to_owned()),
+        Setting::WireProxy(_) => Setting::WireProxy(crate::proxy::WireProxyConfig { config: app.wireproxy_config.trim().to_owned() }),
+        other => other.clone(),
+    };
+    let wireproxy_needs_restart = matches!(&test_setting, Setting::WireProxy(_)) && test_setting != *proxy::active();
     let result = app.proxy_test.lock().unwrap().clone();
     let desc = match &result {
+        _ if wireproxy_needs_restart => tr!("settings-wireproxy-restart-test").to_owned(),
         Some(Some((_, msg))) => msg.clone(),
         Some(None) => tr!("settings-checking").to_owned(),
         None => tr!("settings-proxy-test-desc").to_owned(),
@@ -4381,11 +4443,8 @@ fn network(app: &mut App, ui: &mut Ui) {
     setting_row(ui, tr!("settings-test-connection"), Some(&desc), |ui| {
         if matches!(result, Some(None)) {
             widgets::loader(ui);
-        } else if pill(ui, tr!("settings-test"), None, false).clicked() {
-            let s = match &app.proxy_mode {
-                Setting::Custom(_) => Setting::Custom(app.proxy_url.trim().to_owned()),
-                other => other.clone(),
-            };
+        } else if !wireproxy_needs_restart && pill(ui, tr!("settings-test"), None, false).clicked() {
+            let s = test_setting.clone();
             let (slot, b) = (app.proxy_test.clone(), app.backend.clone());
             *slot.lock().unwrap() = Some(None);
             app.backend.spawn(async move {

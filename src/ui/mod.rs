@@ -1011,6 +1011,9 @@ pub struct App {
     proxy_saved: crate::proxy::Setting,
     proxy_mode: crate::proxy::Setting,
     proxy_url: String,
+    wireproxy_config: String,
+    /// WireGuard config selected by the file picker, handed over from its thread.
+    wireproxy_config_pick: Arc<std::sync::Mutex<Option<std::path::PathBuf>>>,
     proxy_error: Option<String>,
     proxy_test: Arc<std::sync::Mutex<ProxyTest>>,
     /// Close and start again (the proxy changed).
@@ -1186,6 +1189,7 @@ impl App {
             crate::transfer::Transfer::new(backend.data_dir(), Arc::new(move || b.wake()))
         };
         let hotkeys = hotkeys::State::new(backend.data_dir());
+        let wireproxy = crate::proxy::load_wireproxy_config(backend.data_dir());
         let mut app = Self {
             backend,
             audio,
@@ -1411,6 +1415,8 @@ impl App {
                 crate::proxy::Setting::Custom(u) => u.clone(),
                 _ => String::new(),
             },
+            wireproxy_config: wireproxy.config,
+            wireproxy_config_pick: Default::default(),
             proxy_error: None,
             proxy_test: Default::default(),
             restart_app: false,
@@ -3307,14 +3313,6 @@ fn keep_maximized_on(storage: &mut dyn eframe::Storage, area: egui::Rect) {
 fn too_big(size: egui::Vec2, monitor: egui::Vec2) -> bool {
     // A little slack for the invisible resize borders Windows adds around the frame.
     size.x > monitor.x + 24.0 || size.y > monitor.y + 24.0
-}
-
-/// Whether this is the installed or the portable app, or the .deb, the .rpm, the Arch
-/// package or a Flatpak (which only say a new version is out): updates only apply there.
-/// It can't change while running, and the check touches the disk, so it runs once.
-fn updatable() -> bool {
-    static UPDATABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *UPDATABLE.get_or_init(|| crate::update::installed() || crate::update::portable_dir().is_some() || crate::update::packaged())
 }
 
 pub fn fmt_time(secs: u32) -> String {

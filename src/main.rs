@@ -336,6 +336,8 @@ fn main() -> eframe::Result {
             )))
         }),
     );
+    // The managed WireProxy process belongs to this app run, including a failed window start.
+    proxy::shutdown();
     // Start a fresh process on the other renderer: eframe's event loop and GPU state
     // cannot be reset after a failed start. Pass on this launch's arguments, such as a
     // jam link waiting to be joined.

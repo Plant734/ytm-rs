@@ -3209,16 +3209,17 @@ struct StagedNext {
     song: Option<Track>,
 }
 
-/// A restored window size can exceed the monitor (e.g. saved after maximizing),
-/// leaving the player bar partly off-screen. Once at startup, maximize instead.
+/// A restored window size or position can exceed the monitor (e.g. saved before a
+/// remote desktop session changed its resolution), leaving the player bar
+/// partly off-screen. Recheck when the monitor or its scale changes.
 fn fit_window_to_monitor(ctx: &egui::Context) {
-    let done = egui::Id::unique("fit-window-checked");
-    if ctx.data(|d| d.get_temp::<bool>(done).unwrap_or(false)) {
-        return;
-    }
     if std::env::var_os("YTM_BACKGROUND").is_some() {
         // eframe re-applies the saved (often maximized) window state regardless of the
         // builder, so push the test window off-screen here, before it's ever shown.
+        let done = egui::Id::unique("fit-window-background-checked");
+        if ctx.data(|d| d.get_temp::<bool>(done).unwrap_or(false)) {
+            return;
+        }
         ctx.data_mut(|d| d.insert_temp(done, true));
         ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
         ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(-4000.0, 0.0)));
@@ -3232,16 +3233,26 @@ fn fit_window_to_monitor(ctx: &egui::Context) {
     }
     let (outer, monitor, maximized) = ctx.input(|i| (i.viewport().outer_rect, i.viewport().monitor_size, i.viewport().maximized));
     let (Some(outer), Some(monitor)) = (outer, monitor) else { return };
-    ctx.data_mut(|d| d.insert_temp(done, true));
+    let scale_factor = ctx.pixels_per_point();
+    let current = WindowMonitor { size: monitor, scale_factor };
+    let state = egui::Id::unique("fit-window-monitor");
+    let previous = ctx.data(|d| d.get_temp::<WindowMonitor>(state));
+    if previous == Some(current) {
+        return;
+    }
+    ctx.data_mut(|d| d.insert_temp(state, current));
+
+    // On Windows, include the monitor's desktop position and exclude the taskbar.
+    // Other platforms report the current monitor's size from the desktop origin.
+    let area = crate::fullscreen::work_area()
+        .map_or(egui::Rect::from_min_size(egui::Pos2::ZERO, monitor), |r| egui::Rect::from_min_max(r.min / scale_factor, r.max / scale_factor));
+    if previous.is_some() {
+        log::info!("display geometry changed from {previous:?} to {current:?}; fitting window to {area:?}");
+    }
     // A saved size below the minimum (closed while minimized saves a tiny one, which
     // eframe restores as-is) would open a window too small to see: start over centred.
     let min = egui::Vec2::from(crate::MIN_SIZE);
     if maximized != Some(true) && (outer.width() < min.x || outer.height() < min.y) {
-        // On its own monitor, which on a second one doesn't start at the desktop's (0, 0).
-        // Only Windows says where that is; elsewhere the monitor's size from there.
-        let ppp = ctx.pixels_per_point();
-        let area = crate::fullscreen::work_area()
-            .map_or(egui::Rect::from_min_size(egui::Pos2::ZERO, monitor), |r| egui::Rect::from_min_max(r.min / ppp, r.max / ppp));
         let Some(size) = reset_size(area, min) else {
             // Even the minimum doesn't fit this monitor (a small one, zoomed in): grown, it
             // would reach onto the next one. Still tiny and on it, it's maximized there.
@@ -3256,10 +3267,26 @@ fn fit_window_to_monitor(ctx: &egui::Context) {
         ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
         return;
     }
-    if maximized != Some(true) && too_big(outer.size(), monitor) {
-        log::info!("window {outer:?} exceeds monitor {monitor:?}; maximizing");
-        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+    if maximized == Some(true) {
+        return;
     }
+    if too_big(outer.size(), area.size()) {
+        log::info!("window {outer:?} exceeds work area {area:?}; maximizing");
+        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+    } else if !area.expand(8.0).contains(outer.min) || !area.expand(8.0).contains(outer.max) {
+        // Resolution changes can leave a normal (not maximized) window at its old
+        // coordinates even when its size still fits. Keep its size and bring it back.
+        let position = centered_in(area, outer.size());
+        log::info!("window {outer:?} is outside work area {area:?}; moving to {position:?}");
+        ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(position));
+    }
+}
+
+/// The display geometry last checked by `fit_window_to_monitor`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct WindowMonitor {
+    size: egui::Vec2,
+    scale_factor: f32,
 }
 
 /// The size a too-small window starts over at on a monitor's work `area`, or `None` when
@@ -3306,7 +3333,7 @@ fn keep_maximized_on(storage: &mut dyn eframe::Storage, area: egui::Rect) {
     }
 }
 
-/// Whether a window of `size` can't fit on a monitor of `monitor` size. Sizes only: the
+/// Whether a window of `size` can't fit in a monitor's work area. Sizes only: the
 /// window's position is on the whole desktop, so a window on a monitor other than the
 /// one at its origin (0, 0) isn't off-screen. (eframe pulls a saved one back onto a
 /// monitor on Windows and drops an off-screen one on a Mac; on X11 that's the window manager's.)
